@@ -329,7 +329,7 @@ def update_name_table(font: TTFont, family: str, sub_family: str) -> None:
     unique_id = f"1.000;{ps_name}"
 
     copyright_text = (
-        "Copyright (c) 2026 ssvp003. "
+        "Copyright (c) 2026 Gen. "
         "Based on Inter (Copyright 2020 The Inter Project Authors) "
         "and Gen Jyuu Gothic (Copyright 2015 M+ FONTS PROJECT, Copyright 2014, 2015 Adobe Systems Incorporated)."
     )
