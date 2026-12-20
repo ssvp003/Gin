@@ -461,11 +461,11 @@ def build_font(inter_file: str, genjyuu_file: str, sub_family: str) -> None:
     merged_font = merger.merge([to_bytes_io(font_inter), to_bytes_io(font_genjyuu)])
 
     # 5. 日本語の括弧・句読点の外側余白を詰めてUI向けに最適化
-    adjust_jp_brackets_metrics(
-        merged_font,
-        trim_ratio=BRACKET_TRIM_RATIO,
-        min_sb=MIN_PUNCT_SIDE_BEARING,
-    )
+    # adjust_jp_brackets_metrics(
+        # merged_font,
+        # trim_ratio=BRACKET_TRIM_RATIO,
+        # min_sb=MIN_PUNCT_SIDE_BEARING,
+    # )
 
     # 連続約物（例: 、「 や 。」 や 』『 ）の詰まりすぎをGPOSカーニングで保護
     prevent_consecutive_punct_collision(
