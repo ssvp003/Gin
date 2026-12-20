@@ -2,9 +2,14 @@ import io
 from pathlib import Path
 from typing import Any
 from fontTools.merge import Merger
+from fontTools.otlLib.builder import (
+    buildLookup,
+    buildPairPosClassesSubtable,
+    buildValue,
+)
 from fontTools.ttLib import TTFont, newTable
 from fontTools.ttLib.scaleUpem import scale_upem
-from fontTools.feaLib.builder import addOpenTypeFeaturesFromString
+from fontTools.ttLib.tables import otTables
 
 # ==========================================
 # 設定エリア
@@ -16,13 +21,20 @@ FONT_FAMILY = "Gin"
 # Interの相対スケール倍率（源柔ゴシックに対する大きさの微調整。1.0が等倍、1.03〜1.06程度がUIでは見やすい）
 INTER_SCALE_FACTOR = 1.04
 
+# 日本語約物（括弧・句読点）の余白調整設定
+BRACKET_TRIM_RATIO = 0.22      # 全角幅に対して削る外側余白の割合（0.22 = 22%）
+PUNCT_RECOVERY_RATIO = 0.85    # 連続約物（例: 、「 や 』『 ）時に押し戻す割合
+MIN_PUNCT_SIDE_BEARING = 40    # 余白を詰める際に最低限残すサイドベアリング（UPM単位）
+
 # (Interファイル名, 源柔ゴシックファイル名, スタイル名)
 WEIGHT_PAIRS = [
     ("Inter_18pt-Regular.ttf", "GenJyuuGothicL-Regular.ttf", "Regular"),
-    ("Inter_18pt-SemiBold.ttf", "GenJyuuGothicL-Medium.ttf", "Medium"),
+    ("Inter_18pt-Medium.ttf", "GenJyuuGothicL-Medium.ttf", "Medium"),
     ("Inter_18pt-Bold.ttf", "GenJyuuGothicL-Bold.ttf", "Bold"),
+
     # 斜体を追加する場合は以下のように記述（源柔ゴシックは正立のままでOK）
-    ("Inter_18pt-MediumItalic.ttf", "GenJyuuGothicL-Regular.ttf", "Italic"),
+    ("Inter_18pt-Italic.ttf", "GenJyuuGothicL-Regular.ttf", "Italic"),
+    ("Inter_18pt-MediumItalic.ttf", "GenJyuuGothicL-Medium.ttf", "Medium Italic"),
     ("Inter_18pt-BoldItalic.ttf", "GenJyuuGothicL-Bold.ttf", "Bold Italic"),
 ]
 
@@ -65,7 +77,7 @@ PREFER_JP_CODEPOINTS = {
     0x30FB,          # ・ 中黒
     0xFF65,          # ･ 半角中黒
 
-    # 【追加】UIで頻出する矢印・記号類（Interの細身な矢印より和文と馴染む幅を優先）
+    # UIで頻出する矢印・記号類（Interの細身な矢印より和文と馴染む幅を優先）
     0x2190, 0x2191, 0x2192, 0x2193,  # ← ↑ → ↓
     0x2196, 0x2197, 0x2198, 0x2199,  # ↖ ↗ ↘ ↙
     0x21D2, 0x21D4,                  # ⇒ ⇔
@@ -73,6 +85,18 @@ PREFER_JP_CODEPOINTS = {
     0x223C,  # ∼ チルダ演算子
     0x301C,  # 〜 波ダッシュ
     0xFF5E,  # ～ 全角チルダ
+}
+
+# 余白詰め・連続約物カーニングの対象とする約物セット
+JP_OPEN_BRACKETS = {
+    0x3008, 0x300A, 0x300C, 0x300E, 0x3010,
+    0x3014, 0x3016, 0x3018, 0x301A, 0xFF08, 0xFF3B, 0xFF5B,
+}
+
+JP_CLOSE_BRACKETS_AND_PUNCTS = {
+    0x3001, 0x3002,  # 、 。
+    0x3009, 0x300B, 0x300D, 0x300F, 0x3011,
+    0x3015, 0x3017, 0x3019, 0x301B, 0xFF09, 0xFF3D, 0xFF5D,
 }
 
 SKIP_SYNC_TAGS = {
@@ -136,6 +160,7 @@ def apply_metrics_and_style(
         font["post"].italicAngle = italic_angle if is_italic else 0.0
         font["post"].underlinePosition = base_font["post"].underlinePosition
         font["post"].underlineThickness = base_font["post"].underlineThickness
+        font["post"].isFixedPitch = 0  # プロポーショナルフォントとして明示
 
     # OS/2 テーブル
     os2 = font["OS/2"]
@@ -179,6 +204,7 @@ def apply_metrics_and_style(
     os2.recalcAvgCharWidth(font)
     os2.recalcUnicodeRanges(font)
 
+
 def apply_tabular_figures_default(font: TTFont) -> None:
     """InterのGSUBテーブルから 'tnum' (等幅数字) の置換ルールを取得し、デフォルトcmapに適用する"""
     if "GSUB" not in font or "cmap" not in font:
@@ -188,13 +214,11 @@ def apply_tabular_figures_default(font: TTFont) -> None:
     if not gsub.FeatureList or not gsub.LookupList:
         return
 
-    # 'tnum' フィーチャーが参照するLookupインデックスを収集
     tnum_lookup_indices = set()
     for feature_record in gsub.FeatureList.FeatureRecord:
         if feature_record.FeatureTag == "tnum":
             tnum_lookup_indices.update(feature_record.Feature.LookupListIndex)
 
-    # SingleSubst (Type 1) から「通常数字グリフ名 -> 等幅数字グリフ名」のマップを作成
     tnum_map: dict[str, str] = {}
     for idx in tnum_lookup_indices:
         lookup = gsub.LookupList.Lookup[idx]
@@ -205,19 +229,20 @@ def apply_tabular_figures_default(font: TTFont) -> None:
     if not tnum_map:
         return
 
-    # cmapテーブルのグリフ名を等幅数字グリフに差し替え
     for table in font["cmap"].tables:
         if table.isUnicode():
             for cp, glyph_name in list(table.cmap.items()):
                 if glyph_name in tnum_map:
                     table.cmap[cp] = tnum_map[glyph_name]
 
-def adjust_jp_brackets_metrics(font: TTFont, trim_ratio: float = 0.25) -> None:
-    """
-    日本語の始め括弧・終わり括弧の外側余白を削り、UIでの間延びを防ぐ
-    trim_ratio: 削る余白の割合（0.25 なら全角幅の25%分の外側余白を詰める）
-    """
-    if "hmtx" not in font or "cmap" not in font:
+
+def adjust_jp_brackets_metrics(
+    font: TTFont,
+    trim_ratio: float = BRACKET_TRIM_RATIO,
+    min_sb: int = MIN_PUNCT_SIDE_BEARING,
+) -> None:
+    """日本語の始め括弧・終わり括弧の外側余白を削り、UIでの間延びを防ぐ"""
+    if "hmtx" not in font or "cmap" not in font or trim_ratio <= 0:
         return
 
     best_cmap = font.getBestCmap()
@@ -228,38 +253,31 @@ def adjust_jp_brackets_metrics(font: TTFont, trim_ratio: float = 0.25) -> None:
     upem = font["head"].unitsPerEm
     trim_amount = round(upem * trim_ratio)
 
-    # 始め括弧（左側の余白を削る）
-    open_brackets = {
-        0x3008, 0x300A, 0x300C, 0x300E, 0x3010, 0x3014, 0x3016, 0x3018, 0x301A, 0xFF08, 0xFF3B, 0xFF5B
-    }
-    # 終わり括弧・句読点（右側の余白を削る）
-    close_brackets = {
-        0x3001, 0x3002,  # 、 。
-        0x3009, 0x300B, 0x300D, 0x300F, 0x3011, 0x3015, 0x3017, 0x3019, 0x301B, 0xFF09, 0xFF3D, 0xFF5D
-    }
-
-    for cp in open_brackets:
+    # 始め括弧（左側の余白と送り幅を削る）
+    for cp in JP_OPEN_BRACKETS:
         gname = best_cmap.get(cp)
         if gname and gname in hmtx.metrics:
             width, lsb = hmtx.metrics[gname]
-            # 左サイドベアリングが十分にある場合のみ左余白と送り幅を詰める
-            actual_trim = min(trim_amount, max(0, lsb - 40))
+            actual_trim = min(trim_amount, max(0, lsb - min_sb))
             if actual_trim > 0:
                 hmtx.metrics[gname] = (width - actual_trim, lsb - actual_trim)
 
-    for cp in close_brackets:
+    # 終わり括弧・句読点（右側の余白＝送り幅のみを削る）
+    for cp in JP_CLOSE_BRACKETS_AND_PUNCTS:
         gname = best_cmap.get(cp)
         if gname and gname in hmtx.metrics:
             width, lsb = hmtx.metrics[gname]
-            # 送り幅（右側の余白）のみを詰める
-            hmtx.metrics[gname] = (max(lsb + 40, width - trim_amount), lsb)
+            hmtx.metrics[gname] = (max(lsb + min_sb, width - trim_amount), lsb)
+
 
 def prevent_consecutive_punct_collision(
-    font: TTFont, trim_ratio: float = 0.22, recovery_ratio: float = 0.85
+    font: TTFont,
+    trim_ratio: float = BRACKET_TRIM_RATIO,
+    recovery_ratio: float = PUNCT_RECOVERY_RATIO,
 ) -> None:
     """
-    FEA構文を使用して、hmtxで一律に詰めた約物が連続した際（例: 、「 や 。」 や 』『 ）の衝突を防ぐため、
-    GPOSテーブルの 'kern' フィーチャーにプラスのカーニング（間隔の押し戻し）を安全に追加する。
+    既存のGPOSテーブル（欧文カーニング等）を保持したまま、
+    連続する約物（例: 、「 や 。」 や 』『 ）の間隔を押し戻すPairPosルックアップを追加する。
     """
     if "cmap" not in font or "head" not in font:
         return
@@ -273,49 +291,90 @@ def prevent_consecutive_punct_collision(
     if push_back <= 0:
         return
 
-    # 1文字目になり得る約物（終わり括弧・句読点）
-    first_puncts = {
-        0x3001, 0x3002,  # 、 。
-        0x3009, 0x300B, 0x300D, 0x300F, 0x3011, 0x3015, 0x3017, 0x3019, 0x301B,
-        0xFF09, 0xFF3D, 0xFF5D,
-    }
-    # 2文字目になり得る約物（始め括弧）
-    second_puncts = {
-        0x3008, 0x300A, 0x300C, 0x300E, 0x3010, 0x3014, 0x3016, 0x3018, 0x301A,
-        0xFF08, 0xFF3B, 0xFF5B,
-    }
-
-    first_glyphs = sorted({best_cmap[cp] for cp in first_puncts if cp in best_cmap})
-    second_glyphs = sorted({best_cmap[cp] for cp in second_puncts if cp in best_cmap})
+    first_glyphs = sorted(
+        {best_cmap[cp] for cp in JP_CLOSE_BRACKETS_AND_PUNCTS if cp in best_cmap}
+    )
+    second_glyphs = sorted(
+        {best_cmap[cp] for cp in JP_OPEN_BRACKETS if cp in best_cmap}
+    )
 
     if not first_glyphs or not second_glyphs:
         return
 
-    # FEA構文の組み立て
-    first_class_str = " ".join(first_glyphs)
-    second_class_str = " ".join(second_glyphs)
+    # GPOSテーブルが存在しない場合は新規初期化
+    if "GPOS" not in font:
+        gpos_table = otTables.GPOS()
+        gpos_table.Version = 0x00010000
+        gpos_table.ScriptList = otTables.ScriptList()
+        gpos_table.ScriptList.ScriptRecord = []
+        gpos_table.FeatureList = otTables.FeatureList()
+        gpos_table.FeatureList.FeatureRecord = []
+        gpos_table.LookupList = otTables.LookupList()
+        gpos_table.LookupList.Lookup = []
+        font["GPOS"] = newTable("GPOS")
+        font["GPOS"].table = gpos_table
 
-    fea_code = f"""
-    languagesystem DFLT dflt;
-    languagesystem latn dflt;
-    languagesystem kana dflt;
-    languagesystem hani dflt;
+    gpos = font["GPOS"].table
 
-    @first_puncts = [{first_class_str}];
-    @second_puncts = [{second_class_str}];
+    # PairPos (Format 2: クラスベースのペアカーニング) サブテーブルを作成
+    val_record = buildValue({"XAdvance": push_back})
+    pairs = {(tuple(first_glyphs), tuple(second_glyphs)): (val_record, None)}
 
-    feature kern {{
-        pos @first_puncts @second_puncts {push_back};
-    }} kern;
-    """
+    glyph_map = font.getReverseGlyphMap()
+    subtable = buildPairPosClassesSubtable(pairs, glyph_map)
 
-    # 既存のGSUB/GPOSを保持したままフィーチャーをコンパイルして追加
-    addOpenTypeFeaturesFromString(font, fea_code)
+    # ルックアップを作成して LookupList の末尾に追記
+    new_lookup = buildLookup([subtable], flags=0)
+    new_lookup_idx = len(gpos.LookupList.Lookup)
+    gpos.LookupList.Lookup.append(new_lookup)
+
+    # 既存の 'kern' フィーチャーに新しいルックアップインデックスを紐付け
+    kern_feat_idx = None
+    for i, feat_rec in enumerate(gpos.FeatureList.FeatureRecord):
+        if feat_rec.FeatureTag == "kern":
+            feat_rec.Feature.LookupListIndex.append(new_lookup_idx)
+            kern_feat_idx = i
+            break
+
+    # 'kern' フィーチャーが存在しなかった場合は新規作成
+    if kern_feat_idx is None:
+        feat = otTables.Feature()
+        feat.FeatureParams = None
+        feat.LookupListIndex = [new_lookup_idx]
+        feat_rec = otTables.FeatureRecord()
+        feat_rec.FeatureTag = "kern"
+        feat_rec.Feature = feat
+        kern_feat_idx = len(gpos.FeatureList.FeatureRecord)
+        gpos.FeatureList.FeatureRecord.append(feat_rec)
+
+    # DFLT, hani, kana スクリプトに 'kern' が紐づいているか確認し、なければ追加
+    target_scripts = {"DFLT", "hani", "kana"}
+    existing_scripts = {sr.ScriptTag: sr.Script for sr in gpos.ScriptList.ScriptRecord}
+
+    for tag in target_scripts:
+        if tag not in existing_scripts:
+            lang_sys = otTables.LangSys()
+            lang_sys.LookupOrder = None
+            lang_sys.ReqFeatureIndex = 0xFFFF
+            lang_sys.FeatureIndex = [kern_feat_idx]
+            script = otTables.Script()
+            script.DefaultLangSys = lang_sys
+            script.LangSysRecord = []
+            script_rec = otTables.ScriptRecord()
+            script_rec.ScriptTag = tag
+            script_rec.Script = script
+            gpos.ScriptList.ScriptRecord.append(script_rec)
+        else:
+            script = existing_scripts[tag]
+            if script.DefaultLangSys and kern_feat_idx not in script.DefaultLangSys.FeatureIndex:
+                script.DefaultLangSys.FeatureIndex.append(kern_feat_idx)
+            for lang_rec in script.LangSysRecord:
+                if kern_feat_idx not in lang_rec.LangSys.FeatureIndex:
+                    lang_rec.LangSys.FeatureIndex.append(kern_feat_idx)
 
 def update_name_table(font: TTFont, family: str, sub_family: str) -> None:
     """フォント名（nameテーブル）を書き換える"""
     is_italic = "Italic" in sub_family
-
     if sub_family in ("Regular", "Bold", "Italic", "Bold Italic"):
         win_family = family
         win_sub = sub_family
@@ -350,10 +409,9 @@ def update_name_table(font: TTFont, family: str, sub_family: str) -> None:
     name_table = font["name"]
     name_table.names = []
     for name_id, text in name_records.items():
-        name_table.setName(text, name_id, 3, 1, 0x409)   # Windows (English)
-        name_table.setName(text, name_id, 3, 1, 0x0411)  # Windows (Japanese)
-        name_table.setName(text, name_id, 1, 0, 0)       # Mac (Roman)
-        name_table.setName(text, name_id, 1, 1, 11)      # Mac (Japanese)
+        name_table.setName(text, name_id, 3, 1, 0x409)   # Windows (English, UTF-16BE)
+        name_table.setName(text, name_id, 3, 1, 0x0411)  # Windows (Japanese, UTF-16BE)
+        name_table.setName(text, name_id, 1, 0, 0)       # Mac (Roman, ASCII)
 
 
 def to_bytes_io(font: TTFont) -> io.BytesIO:
@@ -380,7 +438,6 @@ def build_font(inter_file: str, genjyuu_file: str, sub_family: str) -> None:
     # 1. Interのサイズ微調整＋UPMを源柔ゴシックに統一
     target_upem = font_genjyuu["head"].unitsPerEm
     inter_upem = font_inter["head"].unitsPerEm
-
     if inter_upem != target_upem or INTER_SCALE_FACTOR != 1.0:
         scaled_upem = round(target_upem * INTER_SCALE_FACTOR)
         scale_upem(font_inter, scaled_upem)
@@ -389,7 +446,7 @@ def build_font(inter_file: str, genjyuu_file: str, sub_family: str) -> None:
     # 2. 約物・記号の優先度調整（Interから除外して源柔ゴシック側を使わせる）
     filter_cmap(font_inter, PREFER_JP_CODEPOINTS)
 
-    # 【追加】Interのデフォルト数字を等幅(tnum)に切り替え
+    # Interのデフォルト数字を等幅(tnum)に切り替え
     apply_tabular_figures_default(font_inter)
 
     # Interの斜体角度を退避
@@ -403,13 +460,21 @@ def build_font(inter_file: str, genjyuu_file: str, sub_family: str) -> None:
     merger.options.drop_tables = ["vhea", "vmtx"]
     merged_font = merger.merge([to_bytes_io(font_inter), to_bytes_io(font_genjyuu)])
 
-    # 【追加】日本語の括弧・句読点の外側余白を詰めてUI向けに最適化
-    trim_ratio = 0.22
-    adjust_jp_brackets_metrics(merged_font, trim_ratio=trim_ratio)
-    # 連続約物（例: 、「 や 。」 や 』『 ）の詰まりすぎをGPOSカーニングで保護
-    prevent_consecutive_punct_collision(merged_font, trim_ratio=trim_ratio, recovery_ratio=0.85)
+    # 5. 日本語の括弧・句読点の外側余白を詰めてUI向けに最適化
+    adjust_jp_brackets_metrics(
+        merged_font,
+        trim_ratio=BRACKET_TRIM_RATIO,
+        min_sb=MIN_PUNCT_SIDE_BEARING,
+    )
 
-    # 5. メトリクス・ウェイト・斜体・フォント名の設定と保存
+    # 連続約物（例: 、「 や 。」 や 』『 ）の詰まりすぎをGPOSカーニングで保護
+    prevent_consecutive_punct_collision(
+        merged_font,
+        trim_ratio=BRACKET_TRIM_RATIO,
+        recovery_ratio=PUNCT_RECOVERY_RATIO,
+    )
+
+    # 6. メトリクス・ウェイト・斜体・フォント名の設定と保存
     apply_metrics_and_style(merged_font, font_genjyuu, sub_family, inter_italic_angle)
     update_name_table(merged_font, FONT_FAMILY, sub_family)
 
@@ -421,4 +486,3 @@ if __name__ == "__main__":
     DIST_DIR.mkdir(parents=True, exist_ok=True)
     for inter_f, genjyuu_f, style in WEIGHT_PAIRS:
         build_font(inter_f, genjyuu_f, style)
-
