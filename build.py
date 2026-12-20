@@ -4,8 +4,7 @@ from typing import Any
 from fontTools.merge import Merger
 from fontTools.ttLib import TTFont, newTable
 from fontTools.ttLib.scaleUpem import scale_upem
-from fontTools.otlLib.builder import buildPairPosClassesSubtable
-from fontTools.ttLib.tables import otTables
+from fontTools.feaLib.builder import addOpenTypeFeaturesFromString
 
 # ==========================================
 # 設定エリア
@@ -259,8 +258,8 @@ def prevent_consecutive_punct_collision(
     font: TTFont, trim_ratio: float = 0.22, recovery_ratio: float = 0.85
 ) -> None:
     """
-    hmtxで一律に詰めた約物が連続した際（例: 、「 や 。」 や 』『 ）の衝突を防ぐため、
-    GPOSテーブルの 'kern' フィーチャーにプラスのカーニング（間隔の押し戻し）を追加する。
+    FEA構文を使用して、hmtxで一律に詰めた約物が連続した際（例: 、「 や 。」 や 』『 ）の衝突を防ぐため、
+    GPOSテーブルの 'kern' フィーチャーにプラスのカーニング（間隔の押し戻し）を安全に追加する。
     """
     if "cmap" not in font or "head" not in font:
         return
@@ -270,7 +269,6 @@ def prevent_consecutive_punct_collision(
         return
 
     upem = font["head"].unitsPerEm
-    # 削った余白の約85%を押し戻す（完全に100%戻すより少し詰まり気味の方がUIでは綺麗に見える）
     push_back = round(upem * trim_ratio * recovery_ratio)
     if push_back <= 0:
         return
@@ -287,79 +285,32 @@ def prevent_consecutive_punct_collision(
         0xFF08, 0xFF3B, 0xFF5B,
     }
 
-    first_glyphs = [best_cmap[cp] for cp in first_puncts if cp in best_cmap]
-    second_glyphs = [best_cmap[cp] for cp in second_puncts if cp in best_cmap]
+    first_glyphs = sorted({best_cmap[cp] for cp in first_puncts if cp in best_cmap})
+    second_glyphs = sorted({best_cmap[cp] for cp in second_puncts if cp in best_cmap})
 
     if not first_glyphs or not second_glyphs:
         return
 
-    # クラスベースのペアカーニング（PairPos Format 2）を構築
-    # ValueRecord: XAdvance に push_back を加算して次の文字との距離を広げる
-    value_record = otTables.ValueRecord()
-    value_record.XAdvance = push_back
+    # FEA構文の組み立て
+    first_class_str = " ".join(first_glyphs)
+    second_class_str = " ".join(second_glyphs)
 
-    pairs = {
-        (tuple(sorted(set(first_glyphs))), tuple(sorted(set(second_glyphs)))): (
-            value_record,
-            None,
-        )
-    }
-    subtable = buildPairPosClassesSubtable(pairs, font.getReverseGlyphMap())
+    fea_code = f"""
+    languagesystem DFLT dflt;
+    languagesystem latn dflt;
+    languagesystem kana dflt;
+    languagesystem hani dflt;
 
-    # GPOSテーブルが存在しない場合は初期化
-    if "GPOS" not in font:
-        gpos_table = otTables.GPOS()
-        gpos_table.Version = 0x00010000
-        gpos_table.ScriptList = otTables.ScriptList()
-        gpos_table.ScriptList.ScriptRecord = []
-        gpos_table.FeatureList = otTables.FeatureList()
-        gpos_table.FeatureList.FeatureRecord = []
-        gpos_table.LookupList = otTables.LookupList()
-        gpos_table.LookupList.Lookup = []
-        font["GPOS"] = newTable("GPOS")
-        font["GPOS"].table = gpos_table
+    @first_puncts = [{first_class_str}];
+    @second_puncts = [{second_class_str}];
 
-    gpos = font["GPOS"].table
+    feature kern {{
+        pos @first_puncts @second_puncts {push_back};
+    }} kern;
+    """
 
-    # 新しい PairPos Lookup を追加
-    lookup = otTables.Lookup()
-    lookup.LookupType = 2  # Pair Adjustment
-    lookup.LookupFlag = 0
-    lookup.SubTable = [subtable]
-    lookup.SubTableCount = 1
-
-    new_lookup_idx = len(gpos.LookupList.Lookup)
-    gpos.LookupList.Lookup.append(lookup)
-    gpos.LookupList.LookupCount = len(gpos.LookupList.Lookup)
-
-    # 既存の 'kern' フィーチャーすべてにこのLookupを紐付ける（なければ新規作成）
-    kern_found = False
-    for feat_rec in gpos.FeatureList.FeatureRecord:
-        if feat_rec.FeatureTag == "kern":
-            feat_rec.Feature.LookupListIndex.append(new_lookup_idx)
-            feat_rec.Feature.LookupCount = len(feat_rec.Feature.LookupListIndex)
-            kern_found = True
-
-    if not kern_found:
-        feat = otTables.Feature()
-        feat.FeatureParams = None
-        feat.LookupListIndex = [new_lookup_idx]
-        feat.LookupCount = 1
-
-        feat_rec = otTables.FeatureRecord()
-        feat_rec.FeatureTag = "kern"
-        feat_rec.Feature = feat
-
-        gpos.FeatureList.FeatureRecord.append(feat_rec)
-        gpos.FeatureList.FeatureCount = len(gpos.FeatureList.FeatureRecord)
-        new_feat_idx = gpos.FeatureList.FeatureCount - 1
-
-        # ScriptList (DFLT, latn, kana, hani 等) にも 'kern' フィーチャーを登録
-        for script_rec in gpos.ScriptList.ScriptRecord:
-            lang_sys = script_rec.Script.DefaultLangSys
-            if lang_sys is not None:
-                lang_sys.FeatureIndex.append(new_feat_idx)
-                lang_sys.FeatureCount = len(lang_sys.FeatureIndex)
+    # 既存のGSUB/GPOSを保持したままフィーチャーをコンパイルして追加
+    addOpenTypeFeaturesFromString(font, fea_code)
 
 def update_name_table(font: TTFont, family: str, sub_family: str) -> None:
     """フォント名（nameテーブル）を書き換える"""
@@ -377,14 +328,23 @@ def update_name_table(font: TTFont, family: str, sub_family: str) -> None:
     ps_name = f"{family}-{sub_family.replace(' ', '')}"
     unique_id = f"1.000;{ps_name}"
 
+    copyright_text = (
+        "Copyright (c) 2026 ssvp003. "
+        "Based on Inter (Copyright 2020 The Inter Project Authors) "
+        "and Gen Jyuu Gothic (Copyright 2015 M+ FONTS PROJECT, Copyright 2014, 2015 Adobe Systems Incorporated)."
+    )
+    license_text = "This Font Software is licensed under the SIL Open Font License, Version 1.1."
+
     name_records = {
+        0: copyright_text,  # Copyright notice
         1: win_family,
         2: win_sub,
         3: unique_id,
         4: full_name,
         6: ps_name,
-        16: family,      # Typographic Family name
-        17: sub_family,  # Typographic Subfamily name
+        13: license_text,   # License Description
+        16: family,
+        17: sub_family,
     }
 
     name_table = font["name"]
