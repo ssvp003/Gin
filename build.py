@@ -18,7 +18,7 @@ INTER_SCALE_FACTOR = 1.04
 
 # (Interファイル名, 源柔ゴシックファイル名, スタイル名)
 WEIGHT_PAIRS = [
-    ("Inter_18pt-Medium.ttf", "GenJyuuGothicL-Regular.ttf", "Regular"),
+    ("Inter_18pt-Regular.ttf", "GenJyuuGothicL-Regular.ttf", "Regular"),
     ("Inter_18pt-SemiBold.ttf", "GenJyuuGothicL-Medium.ttf", "Medium"),
     ("Inter_18pt-Bold.ttf", "GenJyuuGothicL-Bold.ttf", "Bold"),
     # 斜体を追加する場合は以下のように記述（源柔ゴシックは正立のままでOK）
